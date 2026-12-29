@@ -1,0 +1,228 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: ソースを作成
+        run: |
+          mkdir -p app/src/main/java/com/example/notify
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          echo 'android.useAndroidX=true' > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.notify'
+              compileSdk 34
+              defaultConfig { applicationId 'com.example.notify'; minSdk 28; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          dependencies { implementation 'com.google.mlkit:text-recognition-japanese:16.0.1' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <application android:label="レア通知">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection"/>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/notify/MainActivity.java <<'EOF'
+          package com.example.notify;
+          import android.app.Activity;
+          import android.content.*;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Bundle;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              EditText url;
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  url = new EditText(this);
+                  url.setHint("WebhookのURL");
+                  url.setSingleLine();
+                  url.setText(getPreferences(0).getString("url", ""));
+                  Button start = new Button(this), stop = new Button(this);
+                  start.setText("監視を開始");
+                  stop.setText("停止");
+                  box.addView(url); box.addView(start); box.addView(stop);
+                  setContentView(box);
+                  start.setOnClickListener(v -> {
+                      String u = url.getText().toString().trim();
+                      if (!u.startsWith("https://")) { url.setError("URLを貼ってください"); return; }
+                      getPreferences(0).edit().putString("url", u).apply();
+                      MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
+                      startActivityForResult(m.createScreenCaptureIntent(), 1);
+                  });
+                  stop.setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
+              }
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK) return;
+                  startForegroundService(new Intent(this, CaptureService.class)
+                      .putExtra("code", res).putExtra("data", data)
+                      .putExtra("url", url.getText().toString().trim()));
+                  moveTaskToBack(true);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/notify/CaptureService.java <<'EOF'
+          package com.example.notify;
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.hardware.display.*;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import com.google.mlkit.vision.common.InputImage;
+          import com.google.mlkit.vision.text.*;
+          import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class CaptureService extends Service {
+              static final String[] RARE = {"secret", "eternal", "absolute", "シークレット", "エターナル", "アブソリュート"};
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final Map<String, Long> sent = new HashMap<>();
+              MediaProjection projection;
+              VirtualDisplay display;
+              ImageReader reader;
+              TextRecognizer ocr;
+              String url;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  if (projection != null || i == null) return START_NOT_STICKY;
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                      new NotificationChannel("c", "監視", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "c")
+                      .setContentTitle("レアキャラを監視中")
+                      .setSmallIcon(android.R.drawable.ic_menu_view).build());
+                  url = i.getStringExtra("url");
+                  ocr = TextRecognition.getClient(new JapaneseTextRecognizerOptions.Builder().build());
+                  projection = getSystemService(MediaProjectionManager.class)
+                      .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override public void onStop() { stopSelf(); }
+                  }, handler);
+                  DisplayMetrics m = metrics();
+                  reader = ImageReader.newInstance(m.widthPixels, m.heightPixels, PixelFormat.RGBA_8888, 2);
+                  display = projection.createVirtualDisplay("cap", m.widthPixels, m.heightPixels, m.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
+                  handler.postDelayed(this::tick, 3000);
+                  return START_NOT_STICKY;
+              }
+
+              DisplayMetrics metrics() {
+                  DisplayMetrics m = new DisplayMetrics();
+                  getSystemService(DisplayManager.class).getDisplay(0).getRealMetrics(m);
+                  return m;
+              }
+
+              void tick() {
+                  handler.postDelayed(this::tick, 3000);
+                  DisplayMetrics m = metrics();
+                  if (m.widthPixels != reader.getWidth() || m.heightPixels != reader.getHeight()) {
+                      ImageReader old = reader;
+                      reader = ImageReader.newInstance(m.widthPixels, m.heightPixels, PixelFormat.RGBA_8888, 2);
+                      display.resize(m.widthPixels, m.heightPixels, m.densityDpi);
+                      display.setSurface(reader.getSurface());
+                      old.close();
+                      return;
+                  }
+                  Image img = reader.acquireLatestImage();
+                  if (img == null) return;
+                  Image.Plane p = img.getPlanes()[0];
+                  Bitmap full = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), img.getHeight(), Bitmap.Config.ARGB_8888);
+                  full.copyPixelsFromBuffer(p.getBuffer());
+                  Bitmap bm = Bitmap.createBitmap(full, 0, 0, img.getWidth(), img.getHeight());
+                  img.close();
+                  ocr.process(InputImage.fromBitmap(bm, 0)).addOnSuccessListener(t -> check(t, bm));
+              }
+
+              void check(Text text, Bitmap bm) {
+                  List<Text.Line> lines = new ArrayList<>();
+                  for (Text.TextBlock b : text.getTextBlocks()) lines.addAll(b.getLines());
+                  for (Text.Line line : lines) {
+                      for (String rare : RARE) {
+                          if (!line.getText().toLowerCase(Locale.ROOT).contains(rare)) continue;
+                          Rect r = line.getBoundingBox();
+                          String name = "読み取れませんでした";
+                          int best = r.height() * 3;
+                          for (Text.Line o : lines) {
+                              Rect q = o.getBoundingBox();
+                              int gap = r.top - q.centerY();
+                              if (gap > 0 && gap < best && q.left < r.right && q.right > r.left) {
+                                  best = gap;
+                                  name = o.getText();
+                              }
+                          }
+                          String key = rare + name;
+                          long now = System.currentTimeMillis();
+                          if (now - sent.getOrDefault(key, 0L) < 120000) continue;
+                          sent.put(key, now);
+                          String msg = "レア出現！ レア度: " + rare + " / キャラ: " + name;
+                          new Thread(() -> send(msg, bm)).start();
+                      }
+                  }
+              }
+
+              void send(String msg, Bitmap bm) {
+                  try {
+                      HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                      c.setDoOutput(true);
+                      c.setRequestProperty("Content-Type", "multipart/form-data; boundary=XyZ");
+                      c.setRequestProperty("User-Agent", "rare-notify");
+                      try (OutputStream out = c.getOutputStream()) {
+                          out.write(("--XyZ\r\nContent-Disposition: form-data; name=\"content\"\r\n\r\n" + msg
+                              + "\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"screen.jpg\"\r\n"
+                              + "Content-Type: image/jpeg\r\n\r\n").getBytes("UTF-8"));
+                          bm.compress(Bitmap.CompressFormat.JPEG, 85, out);
+                          out.write("\r\n--XyZ--\r\n".getBytes("UTF-8"));
+                      }
+                      c.getResponseCode();
+                      c.disconnect();
+                  } catch (IOException e) {
+                      android.util.Log.e("notify", "send failed", e);
+                  }
+              }
+
+              @Override public void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  if (display != null) display.release();
+                  if (reader != null) reader.close();
+                  if (projection != null) projection.stop();
+              }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: app/build/outputs/apk/debug/app-debug.apk
